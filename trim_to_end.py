@@ -114,6 +114,47 @@ def _extract_tail_frames(video, start_frame, tmpdir):
             for i, name in enumerate(files)]
 
 
+def _extract_head_frames(video, count, tmpdir):
+    """Trích các frame đầu (global index < count) ra PNG.
+    Trả về list (global_index, path) theo thứ tự tăng dần."""
+    pattern = os.path.join(tmpdir, "f_%06d.png")
+    cmd = [
+        FFMPEG, "-v", "error", "-y",
+        "-i", video,
+        "-vf", f"select='lt(n\\,{count})'",
+        "-vsync", "0",
+        pattern,
+    ]
+    rc, out, err = run(cmd)
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg trích frame lỗi: {err.strip()}")
+    files = sorted(f for f in os.listdir(tmpdir)
+                   if f.startswith("f_") and f.endswith(".png"))
+    return [(i, os.path.join(tmpdir, name)) for i, name in enumerate(files)]
+
+
+def extract_last_frame(video, out_png=None):
+    """Xuất frame CUỐI của video ra PNG. Trả về đường dẫn file."""
+    if out_png is None:
+        fd, out_png = tempfile.mkstemp(prefix="lastframe_", suffix=".png")
+        os.close(fd)
+    _, _, _, _, nb = probe(video)
+    last = max(0, (nb or 1) - 1)
+    try:
+        export_frame(video, last, out_png)
+        if os.path.isfile(out_png) and os.path.getsize(out_png) > 0:
+            return out_png
+    except RuntimeError:
+        pass
+    # Dự phòng: nb_frames sai -> lấy frame cuối bằng seek gần cuối
+    cmd = [FFMPEG, "-v", "error", "-y", "-sseof", "-1", "-i", video,
+           "-update", "1", "-frames:v", "1", out_png]
+    rc, o, e = run(cmd)
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg lấy frame cuối lỗi: {e.strip()}")
+    return out_png
+
+
 def _load_gray(path, size):
     """Đọc ảnh -> grayscale float32 [0,1], resize về size=(W,H)."""
     img = Image.open(path).convert("L")
@@ -202,6 +243,117 @@ def export_frame(video, frame_index, out_image):
     rc, o, e = run(cmd)
     if rc != 0:
         raise RuntimeError(f"ffmpeg xuất frame lỗi: {e.strip()}")
+
+
+def export_from(video, start_time, out_video, crf=18):
+    """Re-encode video từ start_time tới hết ra out_video (ghi đè, cắt đầu)."""
+    base = [FFMPEG, "-v", "error", "-y", "-i", video,
+            "-ss", f"{start_time:.6f}",
+            "-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+    rc, o, e = run(base + ["-c:a", "aac", "-b:a", "192k", out_video])
+    if rc != 0:  # video không có audio -> thử lại bỏ audio
+        rc2, o2, e2 = run(base + ["-an", out_video])
+        if rc2 != 0:
+            raise RuntimeError(f"ffmpeg xuất video lỗi: {e.strip()} | {e2.strip()}")
+
+
+def find_head_cut(video, ref_image, seconds=3.0, metric="combined", tol=0.15):
+    """Quét N giây ĐẦU của video, tìm frame XA NHẤT (muộn nhất) vẫn còn khớp
+    ref_image trong ngưỡng tol -> đó là điểm cắt bỏ phần đầu.
+
+    Ý tưởng: video (sinh từ ref_image làm start) lúc đầu giống ref nhất rồi
+    trôi dần. Ta giữ đi tới khi độ giống tụt quá tol so với đỉnh, rồi cắt.
+    tol càng lớn -> chấp nhận trôi nhiều hơn -> cắt bỏ phần đầu nhiều hơn."""
+    width, height, fps, duration, nb_frames = probe(video)
+    size = (width, height)
+
+    count = max(1, int(round(seconds * fps)))
+    if nb_frames:
+        count = min(count, nb_frames)
+
+    ref_gray = _load_gray(ref_image, size)
+
+    tmpdir = tempfile.mkdtemp(prefix="head_cut_")
+    try:
+        frames = _extract_head_frames(video, count, tmpdir)
+        if not frames:
+            raise RuntimeError("Không trích được frame đầu nào.")
+
+        idxs, ssims, mses = [], [], []
+        for gidx, path in frames:
+            g = _load_gray(path, size)
+            idxs.append(gidx)
+            ssims.append(ssim(ref_gray, g, data_range=1.0))
+            mses.append(float(np.mean((ref_gray - g) ** 2)))
+
+        idxs = np.array(idxs)
+        ssims = np.array(ssims)
+        mses = np.array(mses)
+
+        def norm(a):
+            lo, hi = a.min(), a.max()
+            return np.zeros_like(a) if hi - lo < 1e-12 else (a - lo) / (hi - lo)
+
+        if metric == "ssim":
+            score = ssims
+        elif metric == "mse":
+            score = -mses
+        else:  # combined: cao = giống ref nhất
+            score = norm(ssims) + (1.0 - norm(mses))
+
+        best = float(score.max())
+        worst = float(score.min())
+        thr = best - tol * (best - worst)
+        # frame xa nhất (index lớn nhất) mà vẫn >= ngưỡng
+        keep_mask = score >= thr
+        match_gidx = int(idxs[keep_mask].max())
+        best_pos = int(np.where(idxs == match_gidx)[0][0])
+
+        # Bỏ [0 .. match] -> giữ từ frame match+1 (tránh lặp frame ~ ref)
+        start_frame = match_gidx + 1
+        start_time = start_frame / fps
+
+        return {
+            "width": width, "height": height, "fps": fps,
+            "duration": duration, "nb_frames": nb_frames,
+            "match_frame": match_gidx,
+            "start_frame": start_frame,
+            "start_time": start_time,
+            "dropped_head": start_frame,
+            "kept_frames": (nb_frames or start_frame) - start_frame,
+            "match_ssim": float(ssims[best_pos]),
+            "match_mse": float(mses[best_pos]),
+            "table": list(zip(idxs.tolist(), ssims.tolist(), mses.tolist())),
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_head_trim(video, ref_image, seconds=3.0, metric="combined", tol=0.15,
+                  crf=18, out_video=None, progress=None):
+    """Cắt bỏ phần ĐẦU video cho tới frame khớp ref_image cuối cùng.
+
+    ref_image: ảnh mốc (frame cuối video trước, hoặc 1 ảnh do người dùng thả).
+    out_video: mặc định {tên video}_trim.mp4 trong cùng thư mục (ghi đè).
+    Trả về dict kết quả (thêm khoá out_video)."""
+    def say(msg):
+        if progress:
+            progress(msg)
+
+    stem = os.path.splitext(video)[0]
+    if out_video is None:
+        out_video = stem + "_trim.mp4"
+
+    say("Đang phân tích phần đầu video…")
+    info = find_head_cut(video, ref_image, seconds=seconds, metric=metric, tol=tol)
+
+    say(f"Cắt đầu tới frame {info['match_frame']} "
+        f"(bỏ {info['dropped_head']} frame đầu). Đang xuất video…")
+    export_from(video, info["start_time"], out_video, crf=crf)
+
+    info["out_video"] = out_video
+    say("Xong.")
+    return info
 
 
 def run_trim(video, end_image, seconds=3.0, metric="combined", crf=18,
