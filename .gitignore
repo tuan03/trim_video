@@ -1,0 +1,6 @@
+# Bỏ qua TẤT CẢ...
+*
+
+# ...ngoại trừ những file dưới đây
+!.gitignore
+!VeoTrimTool.exe
