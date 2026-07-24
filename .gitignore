@@ -1,6 +1,9 @@
 # Bỏ qua TẤT CẢ...
 *
 
-# ...ngoại trừ những file dưới đây
+# ...ngoại trừ những file cần để chạy tool (exe + ffmpeg kèm DLL)
 !.gitignore
 !VeoTrimTool.exe
+!ffmpeg.exe
+!ffprobe.exe
+!*.dll
