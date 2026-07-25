@@ -11,5 +11,6 @@
 # Source code + tài liệu
 !trim_ui.py
 !trim_to_end.py
+!spoof_metadata_capcut.py
 !build.cmd
 !README.md
